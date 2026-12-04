@@ -138,7 +138,7 @@ def _request(provider: str, payload: dict) -> str:
 def _call_claude(payload: dict) -> str:
     """Call the active LLM provider with retry + exponential backoff. (Name kept for backwards compatibility.)"""
     provider = config.llm_provider()
-    backoff = () if provider == "ollama" else BACKOFF  # a slow local model should not be retried for minutes
+    backoff = () if provider == "ollama" else (BACKOFF if isinstance(BACKOFF, (list, tuple)) else (BACKOFF,))
     last: Exception | None = None
     for attempt in range(len(backoff) + 1):
         try:
