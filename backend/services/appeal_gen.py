@@ -1,4 +1,3 @@
-
 """Appeal letter generation and the watermarked PDF packet.
 
 Engine 1 (optional): an LLM - Claude, Gemini (free tier), Ollama (local, free) or any OpenAI-compatible API - grounded only on retrieved policy clauses and chart evidence.
@@ -10,7 +9,6 @@ Engine 2 (default, offline): deterministic template. If no payer policy was foun
 import hashlib
 import io
 import json
-import logging
 import re
 import time
 from datetime import date
@@ -21,7 +19,7 @@ import httpx
 from .. import config
 from . import deid
 
-BACKOFF = (1.0, 2.0, 4.0)  # Non-Gemini providers only
+BACKOFF = (1.0)  # seconds between retries; tests patch this to ()
 CITE_RE = re.compile(r"\[([PE]\d+)\]")
 NO_POLICY_NOTE = ("NOTE ON POLICY: No published coverage policy from this payer for this service was available in our library when this "
                   "letter was prepared, so it does not quote payer-specific criteria. It relies on the clinical record excerpts below.")
@@ -129,30 +127,18 @@ def _request(provider: str, payload: dict) -> str:
         # "thinking" models spend part of the budget on reasoning, so leave generous head-room
         body = {"model": model, "temperature": 0.2, "max_tokens": max(max_tokens, 4096),
                 "messages": [{"role": "system", "content": system}, *messages]}
-        r = httpx.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, json=body, timeout=httpx.Timeout(25.0, connect=5.0))
+        r = httpx.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, json=body, timeout=20)
         parse = lambda j: ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""  # noqa: E731
-    if r.is_error:
-        # Do not log request headers, API keys, patient data or the full response body.
-        # A short sanitized error code helps distinguish 400/401/403/404/429/5xx.
-        detail = ""
-        try:
-            error = r.json().get("error", {})
-            if isinstance(error, dict):
-                detail = str(error.get("status") or error.get("code") or "")
-        except (ValueError, TypeError, AttributeError):
-            pass
-        logging.getLogger(__name__).error(
-            "LLM provider=%s HTTP status=%s error_code=%s",
-            provider, r.status_code, re.sub(r"[^A-Za-z0-9_-]", "", detail)[:40]
-        )
-        r.raise_for_status()
+    if r.status_code in RETRYABLE:
+        raise httpx.HTTPStatusError("retryable", request=r.request, response=r)
+    r.raise_for_status()
     return parse(r.json()).strip()
 
 
 def _call_claude(payload: dict) -> str:
     """Call the active LLM provider with retry + exponential backoff. (Name kept for backwards compatibility.)"""
     provider = config.llm_provider()
-    backoff = () if provider in ("ollama", "gemini") else BACKOFF  # avoid repeated slow Gemini requests
+    backoff = () if provider == "ollama" else BACKOFF  # a slow local model should not be retried for minutes
     last: Exception | None = None
     for attempt in range(len(backoff) + 1):
         try:
@@ -188,27 +174,22 @@ def claude_letter(claim: dict, a: dict, user: dict) -> str:
 
 
 def generate(claim: dict, a: dict, user: dict, force_llm: bool = False) -> tuple[str, str]:
-    """Use the configured AI provider; never silently substitute a template.
+    """Generate appeal letter using AI or fallback template."""
+    if config.llm_provider():
+        engine = f"{config.llm_label()}:{config.llm_model()}"
+        try:
+            return claude_letter(claim, a, user), engine
+        except CitationError:
+            return template_letter(claim, a, user), "template:fallback-citation"
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).exception(
+                "LLM generation failed: %s", type(e).__name__
+            )
+            return template_letter(claim, a, user), "template:fallback-api"
 
-    Fail explicitly if the provider is missing or the model cannot generate a
-    valid, cited letter. The API route should translate these failures to an
-    appropriate HTTP response without exposing credentials or clinical data.
-    """
-    provider = config.llm_provider()
-    if not provider:
-        raise RuntimeError("AI provider is not configured. Set LLM_PROVIDER and its API key.")
-    try:
-        letter = claude_letter(claim, a, user)
-    except Exception as exc:
-        logging.getLogger(__name__).exception(
-            "LLM generation failed: provider=%s error_type=%s",
-            provider, type(exc).__name__
-        )
-        raise RuntimeError(
-            "AI appeal generation failed. Check server logs for the provider HTTP status "
-            "and verify API key, model availability, quota and billing."
-        ) from exc
-    return letter, f"{config.llm_label()}:{config.llm_model()}"
+    return template_letter(claim, a, user), "template"
+
 
 
 # ------------------------------------------------------------------ PDF packet
