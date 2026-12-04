@@ -172,17 +172,24 @@ def claude_letter(claim: dict, a: dict, user: dict) -> str:
     return text
 
 
+
 def generate(claim: dict, a: dict, user: dict, force_llm: bool = False) -> tuple[str, str]:
-    """Return (letter, engine). Engine is '<provider>:<model>' (e.g. 'claude:...', 'gemini:...', 'ollama:...'), 'template' or 'template:fallback-<reason>'."""
+    """Generate appeal letter using AI or fallback template."""
     if config.llm_provider():
         engine = f"{config.llm_label()}:{config.llm_model()}"
         try:
             return claude_letter(claim, a, user), engine
         except CitationError:
             return template_letter(claim, a, user), "template:fallback-citation"
-        except Exception:
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).exception(
+                "LLM generation failed: %s", type(e).__name__
+            )
             return template_letter(claim, a, user), "template:fallback-api"
+
     return template_letter(claim, a, user), "template"
+
 
 
 # ------------------------------------------------------------------ PDF packet
